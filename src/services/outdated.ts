@@ -6,6 +6,7 @@ import { getErrorMessage } from '../utils/errors.js';
 import { mapLimit } from '../utils/limit.js';
 import { config } from '../config.js';
 import logger from '../utils/logger.js';
+import { allDependencies, loadProject, workspaceLinks } from '../project.js';
 import { checkIfAnyPackagesExist } from '../utils/packageJson.js';
 
 export const outdated = async (): Promise<void> => {
@@ -13,10 +14,11 @@ export const outdated = async (): Promise<void> => {
         await checkIfAnyPackagesExist();
         const packageJson = await readPackageJson();
 
-        const entries = [
-            ...Object.entries(packageJson.dependencies),
-            ...Object.entries(packageJson.devDependencies),
-        ];
+        const project = await loadProject();
+        const linked = workspaceLinks(project)[project.current.path] ?? {};
+        const entries = Object.entries(allDependencies(packageJson)).filter(
+            ([name]) => !linked[name]
+        );
 
         const results = await mapLimit(entries, config.networkConcurrency, async ([name, range]) => {
             try {

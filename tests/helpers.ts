@@ -4,6 +4,8 @@ import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
 import * as tar from 'tar';
+import { packagePath } from '../src/store/packages.js';
+import type { ResolvedPackage } from '../src/resolver/resolve.js';
 import type { AbbreviatedPackument, AbbreviatedVersion } from '../src/types/npm.js';
 import type { MetadataFetcher } from '../src/resolver/registry.js';
 import { FluxError } from '../src/utils/errors.js';
@@ -60,6 +62,8 @@ export interface FakePackage {
     version: string;
     dependencies?: Record<string, string>;
     optionalDependencies?: Record<string, string>;
+    peerDependencies?: Record<string, string>;
+    peerDependenciesMeta?: Record<string, { optional?: boolean }>;
     tarball?: string;
     integrity?: string;
 }
@@ -82,6 +86,8 @@ export const fakeRegistry = (
             version: pkg.version,
             dependencies: pkg.dependencies,
             optionalDependencies: pkg.optionalDependencies,
+            peerDependencies: pkg.peerDependencies,
+            peerDependenciesMeta: pkg.peerDependenciesMeta,
             dist: {
                 tarball: pkg.tarball ?? `https://example.test/${pkg.name}-${pkg.version}.tgz`,
                 integrity: pkg.integrity ?? sha512(Buffer.from(`${pkg.name}@${pkg.version}`)),
@@ -107,4 +113,41 @@ export const fakeRegistry = (
     };
 
     return { fetcher, calls };
+};
+
+export const storedPackage = async (
+    name: string,
+    version: string,
+    options: {
+        dependencies?: Record<string, string>;
+        scripts?: Record<string, string>;
+        files?: Record<string, string>;
+    } = {}
+): Promise<ResolvedPackage> => {
+    const integrity = sha512(Buffer.from(`${name}@${version}`));
+    const dir = packagePath(integrity);
+    const files = {
+        'package.json': JSON.stringify({ name, version, scripts: options.scripts }),
+        ...options.files,
+    };
+
+    for (const [file, content] of Object.entries(files)) {
+        await fs.promises.mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+        await fs.promises.writeFile(path.join(dir, file), content);
+    }
+
+    return {
+        id: `${name}@${version}`,
+        name,
+        version,
+        tarball: '',
+        integrity,
+        dependencies: options.dependencies ?? {},
+        optional: false,
+    };
+};
+
+export const writeJson = async (file: string, data: unknown): Promise<void> => {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(file, JSON.stringify(data));
 };

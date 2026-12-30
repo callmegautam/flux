@@ -6,6 +6,7 @@ interface InstallArgs {
     flux: boolean;
     'save-dev': boolean;
     offline: boolean;
+    'ignore-scripts': boolean;
 }
 
 const command: CommandModule<object, InstallArgs> = {
@@ -34,12 +35,18 @@ const command: CommandModule<object, InstallArgs> = {
                 type: 'boolean',
                 description: 'Resolve only from the local cache, never hit the network',
                 default: false,
+            })
+            .option('ignore-scripts', {
+                type: 'boolean',
+                description: 'Do not run any lifecycle scripts',
+                default: false,
             }),
     handler: async (argv) => {
         await install(argv.package ?? null, null, {
             isFlux: argv.flux,
             dev: argv['save-dev'],
             offline: argv.offline,
+            ignoreScripts: argv['ignore-scripts'],
         });
     },
 };

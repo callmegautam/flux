@@ -10,11 +10,20 @@ import { reinstall } from './services/reinstall.js';
 import { run } from './services/run.js';
 import { uninstall } from './services/uninstall.js';
 import { update } from './services/update.js';
+import { tree, why } from './services/tree.js';
+import { search } from './services/search.js';
+import { audit } from './services/audit.js';
+import { cachePrune } from './services/prune.js';
 
 export {
     cacheClean,
     cacheDir,
     cacheInfo,
+    cachePrune,
+    audit,
+    search,
+    tree,
+    why,
     clearCache,
     info,
     init,

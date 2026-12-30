@@ -1,41 +1,24 @@
 import semver from 'semver';
-import { readPackageJson, writePackageJson } from '../utils/fileSystem.js';
+import { writePackageJson } from '../utils/fileSystem.js';
 import { getErrorMessage } from '../utils/errors.js';
 import logger from '../utils/logger.js';
-import { parseSpecifier, resolve } from '../resolver/resolve.js';
-import type { RootRequest } from '../resolver/resolve.js';
-import { materialize } from '../store/materialize.js';
-import { linkGraph } from '../store/linker.js';
-import {
-    buildLockfile,
-    graphFromLockfile,
-    isLockfileCurrent,
-    readLockfile,
-    writeLockfile,
-} from '../lockfile.js';
+import { ROOT_IMPORTER, parseSpecifier } from '../resolver/resolve.js';
+import type { ResolutionGraph } from '../resolver/resolve.js';
+import { allDependencies, loadProject } from '../project.js';
+import { runProjectScripts } from '../scripts/lifecycle.js';
+import { syncProject } from './sync.js';
 
 export interface InstallOptions {
     isFlux?: boolean;
     projectDir?: string;
     offline?: boolean;
     dev?: boolean;
+    ignoreScripts?: boolean;
 }
 
 const preferredRange = (requested: string, version: string): string => {
     if (requested === 'latest' || requested === '*' || requested === '') return `^${version}`;
     return requested;
-};
-
-const toRoots = (
-    dependencies: Record<string, string>,
-    devDependencies: Record<string, string>
-): RootRequest[] => {
-    const merged = new Map<string, string>();
-    for (const [name, range] of Object.entries(dependencies)) merged.set(name, range);
-    for (const [name, range] of Object.entries(devDependencies)) {
-        if (!merged.has(name)) merged.set(name, range);
-    }
-    return [...merged].map(([name, range]) => ({ name, range }));
 };
 
 export const install = async (
@@ -45,13 +28,11 @@ export const install = async (
 ): Promise<void> => {
     const options: InstallOptions =
         typeof isFluxOrOptions === 'boolean' ? { isFlux: isFluxOrOptions } : isFluxOrOptions;
-    const projectDir = options.projectDir ?? process.cwd();
-    const isFlux = options.isFlux ?? false;
 
     try {
-        const packageJson = await readPackageJson();
-        const dependencies = { ...packageJson.dependencies };
-        const devDependencies = { ...packageJson.devDependencies };
+        const project = await loadProject(options.projectDir ?? process.cwd());
+        const { manifest } = project.current;
+        const { dependencies, devDependencies } = manifest;
 
         let requestedName: string | null = null;
 
@@ -63,48 +44,58 @@ export const install = async (
             else dependencies[parsed.name] = range;
         }
 
-        const roots = toRoots(dependencies, devDependencies);
+        const hasDependencies = project.importers.some(
+            (importer) => Object.keys(allDependencies(importer.manifest)).length > 0
+        );
 
-        if (roots.length === 0) {
+        if (!hasDependencies && project.importers.length === 1) {
+            if (!options.ignoreScripts) {
+                await runProjectScripts(project.rootDir, project.rootDir, manifest, [
+                    'preinstall',
+                    'install',
+                    'postinstall',
+                    'prepare',
+                ]);
+            }
             logger.info('No dependencies found in package.json. Nothing to install.');
             return;
         }
 
-        const lockfile = await readLockfile(projectDir);
-        const reusable =
-            requestedName === null &&
-            lockfile !== null &&
-            isLockfileCurrent(lockfile, dependencies, devDependencies);
+        const saveRequested = async (name: string, graph: ResolutionGraph): Promise<void> => {
+            const target = options.dev ? devDependencies : dependencies;
+            const { path: importerPath } = project.current;
+            const roots =
+                importerPath === ROOT_IMPORTER ? graph.roots : graph.workspaces?.[importerPath];
+            const rootId = roots?.[name];
+            const linkedPath = graph.links?.[importerPath]?.[name];
+            const version =
+                (rootId ? graph.packages.get(rootId)?.version : undefined) ??
+                project.importers.find((importer) => importer.path === linkedPath)?.manifest.version;
 
-        const graph = reusable
-            ? graphFromLockfile(lockfile)
-            : await resolve(roots, { offline: options.offline });
-
-        if (reusable) logger.info('Using flux-lock.json (resolution skipped).');
-
-        await materialize(graph, { useFluxRegistry: isFlux });
-        const result = await linkGraph(projectDir, graph);
-
-        if (requestedName !== null) {
-            const rootId = graph.roots[requestedName];
-            const resolved = rootId ? graph.packages.get(rootId) : undefined;
-
-            if (resolved) {
-                const target = options.dev ? devDependencies : dependencies;
-                const requested = target[requestedName] ?? 'latest';
-                target[requestedName] = preferredRange(requested, resolved.version);
-                logger.success(`Package ${resolved.name}@${resolved.version} installed successfully.`);
+            if (version) {
+                target[name] = preferredRange(target[name] ?? 'latest', version);
+                logger.success(`Package ${name}@${version} installed successfully.`);
             }
-        } else {
+            await writePackageJson(manifest, project.current.dir);
+        };
+
+        const { graph, imported } = await syncProject(project, {
+            offline: options.offline,
+            useFluxRegistry: options.isFlux,
+            ignoreScripts: options.ignoreScripts,
+            shouldResolve: requestedName !== null,
+            runsProjectScripts: requestedName === null,
+            beforeSave:
+                requestedName === null
+                    ? undefined
+                    : (resolved) => saveRequested(requestedName, resolved),
+        });
+
+        if (requestedName === null) {
             logger.success(
-                `Installed ${graph.packages.size} package(s) (${result.imported} newly linked from store).`
+                `Installed ${graph.packages.size} package(s) (${imported} newly linked from store).`
             );
         }
-
-        packageJson.dependencies = dependencies;
-        packageJson.devDependencies = devDependencies;
-        await writePackageJson(packageJson);
-        await writeLockfile(projectDir, buildLockfile(graph, dependencies, devDependencies));
     } catch (error) {
         logger.error(`Error while installing package: ${getErrorMessage(error)}`);
         process.exit(1);
