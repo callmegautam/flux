@@ -10,6 +10,9 @@ import run from './run.js';
 import info from './info.js';
 import clear from './clear.js';
 import cache from './cache.js';
+import why from './why.js';
+import search from './search.js';
+import audit from './audit.js';
 
 const commands: CommandModule<any, any>[] = [
     init,
@@ -23,6 +26,9 @@ const commands: CommandModule<any, any>[] = [
     info,
     clear,
     cache,
+    why,
+    search,
+    audit,
 ];
 
 export default function registerCommands(yargs: Argv): void {

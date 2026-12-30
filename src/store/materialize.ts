@@ -52,8 +52,10 @@ export const materialize = async (
         }
     }
 
-    for (const [name, id] of Object.entries(graph.roots)) {
-        if (!graph.packages.has(id)) delete graph.roots[name];
+    for (const roots of [graph.roots, ...Object.values(graph.workspaces ?? {})]) {
+        for (const [name, id] of Object.entries(roots)) {
+            if (!graph.packages.has(id)) delete roots[name];
+        }
     }
 
     return { downloaded };

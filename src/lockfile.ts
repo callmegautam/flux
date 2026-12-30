@@ -14,14 +14,19 @@ export interface LockfileEntry {
     optional?: boolean;
 }
 
+export interface ImporterSpecs {
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+}
+
+export interface LockfileImporter extends ImporterSpecs {
+    resolved?: Record<string, string>;
+    links?: Record<string, string>;
+}
+
 export interface Lockfile {
     lockfileVersion: number;
-    importers: {
-        '.': {
-            dependencies: Record<string, string>;
-            devDependencies: Record<string, string>;
-        };
-    };
+    importers: { '.': LockfileImporter; [path: string]: LockfileImporter };
     roots: Record<string, string>;
     packages: Record<string, LockfileEntry>;
 }
@@ -44,7 +49,8 @@ export const readLockfile = async (projectDir: string): Promise<Lockfile | null>
 export const buildLockfile = (
     graph: ResolutionGraph,
     dependencies: Record<string, string>,
-    devDependencies: Record<string, string>
+    devDependencies: Record<string, string>,
+    members: Record<string, ImporterSpecs> = {}
 ): Lockfile => {
     const packages: Record<string, LockfileEntry> = {};
 
@@ -66,13 +72,29 @@ export const buildLockfile = (
     const sortRecord = (record: Record<string, string>): Record<string, string> =>
         Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
 
+    const importer = (
+        at: string,
+        specs: ImporterSpecs,
+        resolved?: Record<string, string>
+    ): LockfileImporter => {
+        const links = graph.links?.[at];
+        return {
+            dependencies: sortRecord(specs.dependencies),
+            devDependencies: sortRecord(specs.devDependencies),
+            ...(resolved ? { resolved: sortRecord(resolved) } : {}),
+            ...(links ? { links: sortRecord(links) } : {}),
+        };
+    };
+
+    const workspaceImporters = Object.entries(members)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([at, specs]) => [at, importer(at, specs, graph.workspaces?.[at] ?? {})]);
+
     return {
         lockfileVersion: LOCKFILE_VERSION,
         importers: {
-            '.': {
-                dependencies: sortRecord(dependencies),
-                devDependencies: sortRecord(devDependencies),
-            },
+            '.': importer('.', { dependencies, devDependencies }),
+            ...Object.fromEntries(workspaceImporters),
         },
         roots: sortRecord(graph.roots),
         packages,
@@ -93,15 +115,31 @@ const sameRecord = (a: Record<string, string>, b: Record<string, string>): boole
 export const isLockfileCurrent = (
     lockfile: Lockfile,
     dependencies: Record<string, string>,
-    devDependencies: Record<string, string>
+    devDependencies: Record<string, string>,
+    members: Record<string, ImporterSpecs> = {},
+    links: Record<string, Record<string, string>> = {}
 ): boolean => {
-    const importer = lockfile.importers['.'];
-    if (!sameRecord(importer.dependencies, dependencies)) return false;
-    if (!sameRecord(importer.devDependencies ?? {}, devDependencies)) return false;
+    const wanted: Record<string, ImporterSpecs> = {
+        '.': { dependencies, devDependencies },
+        ...members,
+    };
+    if (Object.keys(lockfile.importers).length !== Object.keys(wanted).length) return false;
 
-    for (const id of Object.values(lockfile.roots)) {
-        if (!lockfile.packages[id]) return false;
+    for (const [at, specs] of Object.entries(wanted)) {
+        const importer = lockfile.importers[at];
+        if (!importer) return false;
+        if (!sameRecord(importer.dependencies, specs.dependencies)) return false;
+        if (!sameRecord(importer.devDependencies ?? {}, specs.devDependencies)) return false;
+        if (!sameRecord(importer.links ?? {}, links[at] ?? {})) return false;
     }
+
+    const rootIds = [
+        ...Object.values(lockfile.roots),
+        ...Object.values(lockfile.importers).flatMap((importer) =>
+            Object.values(importer.resolved ?? {})
+        ),
+    ];
+    if (rootIds.some((id) => !lockfile.packages[id])) return false;
 
     for (const entry of Object.values(lockfile.packages)) {
         for (const depId of Object.values(entry.dependencies ?? {})) {
@@ -132,5 +170,13 @@ export const graphFromLockfile = (lockfile: Lockfile): ResolutionGraph => {
         });
     }
 
-    return { roots: { ...lockfile.roots }, packages };
+    const workspaces: Record<string, Record<string, string>> = {};
+    const links: Record<string, Record<string, string>> = {};
+
+    for (const [at, importer] of Object.entries(lockfile.importers)) {
+        if (importer.resolved) workspaces[at] = { ...importer.resolved };
+        if (importer.links) links[at] = { ...importer.links };
+    }
+
+    return { roots: { ...lockfile.roots }, packages, workspaces, links };
 };

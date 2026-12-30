@@ -1,10 +1,11 @@
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
-import { packagePath } from './packages.js';
+import { markCopied, packagePath } from './packages.js';
 import { pathExists } from './atomic.js';
 import { errorCode, getErrorMessage } from '../utils/errors.js';
 import { mapLimit } from '../utils/limit.js';
+import { ROOT_IMPORTER } from '../resolver/resolve.js';
 import type { ResolutionGraph, ResolvedPackage } from '../resolver/resolve.js';
 import type { PackageBin } from '../types/npm.js';
 import logger from '../utils/logger.js';
@@ -23,11 +24,14 @@ const virtualDirName = (id: string): string => id.replace(/\//g, '+');
 export const virtualPackageDir = (nodeModules: string, pkg: ResolvedPackage): string =>
     path.join(nodeModules, config.virtualStoreDir, virtualDirName(pkg.id), 'node_modules', pkg.name);
 
-const virtualNodeModules = (nodeModules: string, pkg: ResolvedPackage): string =>
+export const builtMarkerPath = (nodeModules: string, pkg: ResolvedPackage): string =>
+    path.join(nodeModules, config.virtualStoreDir, virtualDirName(pkg.id), '.built');
+
+export const virtualNodeModules = (nodeModules: string, pkg: ResolvedPackage): string =>
     path.join(nodeModules, config.virtualStoreDir, virtualDirName(pkg.id), 'node_modules');
 
-const linkFile = async (source: string, target: string): Promise<void> => {
-    if (!copyFallback) {
+const linkFile = async (source: string, target: string, isCopy: boolean): Promise<void> => {
+    if (!isCopy && !copyFallback) {
         try {
             await fs.promises.link(source, target);
             return;
@@ -41,10 +45,14 @@ const linkFile = async (source: string, target: string): Promise<void> => {
         }
     }
 
-    await fs.promises.copyFile(source, target);
+    await fs.promises.copyFile(source, target, fs.constants.COPYFILE_FICLONE);
 };
 
-export const importPackage = async (storeDir: string, targetDir: string): Promise<void> => {
+export const importPackage = async (
+    storeDir: string,
+    targetDir: string,
+    isCopy = false
+): Promise<void> => {
     const entries = await fs.promises.readdir(storeDir, { withFileTypes: true });
     await fs.promises.mkdir(targetDir, { recursive: true });
 
@@ -53,7 +61,7 @@ export const importPackage = async (storeDir: string, targetDir: string): Promis
         const target = path.join(targetDir, entry.name);
 
         if (entry.isDirectory()) {
-            await importPackage(source, target);
+            await importPackage(source, target, isCopy);
             return;
         }
 
@@ -65,7 +73,7 @@ export const importPackage = async (storeDir: string, targetDir: string): Promis
             return;
         }
 
-        if (entry.isFile()) await linkFile(source, target);
+        if (entry.isFile()) await linkFile(source, target, isCopy);
     });
 };
 
@@ -128,7 +136,7 @@ const writeWindowsShim = async (binDir: string, name: string, target: string): P
     );
 };
 
-const linkBin = async (
+export const linkBin = async (
     nodeModules: string,
     pkg: ResolvedPackage,
     packageDir: string
@@ -190,9 +198,28 @@ export interface LinkResult {
     linked: number;
 }
 
+export interface LinkOptions {
+    copy?: ReadonlySet<string>;
+    beforeBins?: () => Promise<void>;
+}
+
+const pruneVirtualStore = async (nodeModules: string, graph: ResolutionGraph): Promise<void> => {
+    const virtualStore = path.join(nodeModules, config.virtualStoreDir);
+    const keep = new Set([...graph.packages.keys()].map(virtualDirName));
+
+    for (const name of await fs.promises.readdir(virtualStore)) {
+        if (keep.has(name)) continue;
+        await fs.promises.rm(path.join(virtualStore, name), { recursive: true, force: true });
+    }
+};
+
+const linkDirectory = async (linkPath: string, targetDir: string): Promise<void> =>
+    symlinkIfNeeded(path.relative(path.dirname(linkPath), targetDir), linkPath, DIR_LINK_TYPE);
+
 export const linkGraph = async (
     projectDir: string,
-    graph: ResolutionGraph
+    graph: ResolutionGraph,
+    options: LinkOptions = {}
 ): Promise<LinkResult> => {
     const nodeModules = path.join(projectDir, 'node_modules');
     await fs.promises.mkdir(path.join(nodeModules, config.virtualStoreDir), { recursive: true });
@@ -202,11 +229,18 @@ export const linkGraph = async (
 
     await mapLimit(packages, config.fsConcurrency, async (pkg) => {
         const targetDir = virtualPackageDir(nodeModules, pkg);
+        const isCopy = options.copy?.has(pkg.id) ?? false;
+        const isReady = isCopy
+            ? await pathExists(builtMarkerPath(nodeModules, pkg))
+            : await pathExists(path.join(targetDir, 'package.json'));
+        if (isReady) return;
 
-        if (!(await pathExists(path.join(targetDir, 'package.json')))) {
-            await importPackage(packagePath(pkg.integrity), targetDir);
-            imported++;
-        }
+        // A package about to be built must not share inodes with the store.
+        if (isCopy) await fs.promises.rm(targetDir, { recursive: true, force: true });
+
+        await importPackage(packagePath(pkg.integrity), targetDir, isCopy);
+        if (isCopy || copyFallback) await markCopied(pkg.integrity);
+        imported++;
     });
 
     await mapLimit(packages, config.fsConcurrency, async (pkg) => {
@@ -216,34 +250,63 @@ export const linkGraph = async (
             const dep = graph.packages.get(depId);
             if (!dep) continue;
 
-            const depDir = virtualPackageDir(nodeModules, dep);
-            const linkPath = path.join(ownNodeModules, ...depName.split('/'));
-            await symlinkIfNeeded(path.relative(path.dirname(linkPath), depDir), linkPath, DIR_LINK_TYPE);
+            await linkDirectory(
+                path.join(ownNodeModules, ...depName.split('/')),
+                virtualPackageDir(nodeModules, dep)
+            );
         }
     });
 
-    const rootNames = new Set<string>();
+    await pruneVirtualStore(nodeModules, graph);
+    await options.beforeBins?.();
 
-    for (const [name, id] of Object.entries(graph.roots)) {
-        const pkg = graph.packages.get(id);
-        if (!pkg) continue;
+    const importers = new Set([
+        ROOT_IMPORTER,
+        ...Object.keys(graph.workspaces ?? {}),
+        ...Object.keys(graph.links ?? {}),
+    ]);
+    let linked = 0;
 
-        const packageDir = virtualPackageDir(nodeModules, pkg);
-        const linkPath = path.join(nodeModules, ...name.split('/'));
+    for (const importer of importers) {
+        const importerModules = path.join(projectDir, importer, 'node_modules');
+        const roots = importer === ROOT_IMPORTER ? graph.roots : (graph.workspaces?.[importer] ?? {});
+        const targets: Array<[string, string, ResolvedPackage | undefined]> = [];
 
-        await symlinkIfNeeded(path.relative(path.dirname(linkPath), packageDir), linkPath, DIR_LINK_TYPE);
-        rootNames.add(name);
-
-        try {
-            await linkBin(nodeModules, pkg, packageDir);
-        } catch (error) {
-            logger.warning(`Could not link binaries for ${pkg.id}: ${getErrorMessage(error)}`);
+        for (const [name, id] of Object.entries(roots)) {
+            const pkg = graph.packages.get(id);
+            if (pkg) targets.push([name, virtualPackageDir(nodeModules, pkg), pkg]);
         }
+        for (const [name, memberPath] of Object.entries(graph.links?.[importer] ?? {})) {
+            targets.push([name, path.join(projectDir, memberPath), undefined]);
+        }
+
+        const names = new Set<string>();
+
+        for (const [name, packageDir, pkg] of targets) {
+            await linkDirectory(path.join(importerModules, ...name.split('/')), packageDir);
+            names.add(name);
+
+            const binSource = pkg ?? {
+                id: name,
+                name,
+                version: '',
+                tarball: '',
+                integrity: '',
+                dependencies: {},
+                optional: false,
+            };
+            try {
+                await linkBin(importerModules, binSource, packageDir);
+            } catch (error) {
+                logger.warning(`Could not link binaries for ${binSource.id}: ${getErrorMessage(error)}`);
+            }
+        }
+
+        await prune(importerModules, names);
+        linked += names.size;
     }
 
-    await prune(nodeModules, rootNames);
-
-    return { imported, linked: rootNames.size };
+    return { imported, linked };
 };
 
 export const unlinkRoot = async (projectDir: string, name: string): Promise<void> => {

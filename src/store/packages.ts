@@ -7,6 +7,13 @@ import { FluxError, getErrorMessage } from '../utils/errors.js';
 
 export const packagePath = (integrity: string): string => packageDirPath(integrity);
 
+export const copiedMarkerPath = (packageDir: string): string => `${packageDir}.copied`;
+
+// Copied packages leave no hardlink behind, so prune cannot tell whether they are in use.
+export const markCopied = async (integrity: string): Promise<void> => {
+    await fs.promises.writeFile(copiedMarkerPath(packageDirPath(integrity)), '');
+};
+
 export const hasPackage = async (integrity: string): Promise<boolean> =>
     pathExists(path.join(packageDirPath(integrity), 'package.json'));
 

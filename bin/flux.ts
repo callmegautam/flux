@@ -26,5 +26,5 @@ process.on('SIGINT', () => {
 });
 
 process.on('exit', () => {
-    console.log(`\n Processed in ${timer.stop()}`);
+    if (!process.argv.includes('--json')) console.log(`\n Processed in ${timer.stop()}`);
 });

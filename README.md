@@ -10,6 +10,8 @@ Flux is alpha software and is not ready for production use. See [Limitations](#l
 - [Commands](#commands)
 - [Configuration](#configuration)
 - [How installs work](#how-installs-work)
+- [Lifecycle scripts](#lifecycle-scripts)
+- [Workspaces](#workspaces)
 - [Limitations](#limitations)
 - [Contributing](#contributing)
 - [License](#license)
@@ -82,6 +84,10 @@ flux uninstall [package]      Remove one package, or all of them
 flux reinstall [package]      Reinstall one package, or all of them
 flux update [package]         Update one package, or all of them
 flux list                     List installed dependencies
+flux list --tree [--depth N]  Show the dependency tree from the lockfile
+flux why <package>            Show every path that pulls a package in
+flux search <query> [--limit N]  Search the npm registry
+flux audit [--prod] [--audit-level <level>]  Check for known vulnerabilities
 flux outdated                 Show packages with a newer version available
 flux info <package>           Show registry information for a package
 flux run <script>             Run a script from package.json
@@ -89,6 +95,7 @@ flux clear                    Delete every cache layer
 flux cache info               Show the size of each cache layer
 flux cache dir                Print the cache location
 flux cache clean [--metadata] [--tarballs] [--packages] [--all]
+flux cache prune [--dry-run]  Remove stored packages no project uses
 ```
 
 Most commands have aliases, such as `add` for `install` and `ls` for `list`. Run `flux --help` for the full list.
@@ -108,6 +115,63 @@ flux uninstall express
 - `--save-dev` (`-D`) to record the package under `devDependencies`
 - `--offline` to resolve only from the local cache and never hit the network
 - `--flux` to resolve tarballs through the Flux registry instead of npm
+- `--ignore-scripts` to run no lifecycle scripts (also on `reinstall`)
+
+`list --tree`, `why`, `search` and `audit` accept `--json`.
+
+### Audit
+
+`audit` sends the exact versions in `flux-lock.json` to npm's advisory
+database, even if you install through the Flux registry. `--audit-level` takes
+`low` (default), `moderate`, `high` or `critical`.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Nothing at or above the audit level |
+| `1` | Vulnerabilities found at or above the audit level |
+| `2` | The audit could not run |
+
+## Lifecycle scripts
+
+Your project's own `preinstall`, `install`, `postinstall` and `prepare` scripts
+run on a plain `flux install`. Dependencies run their install scripts only if
+you allow them by name:
+
+```json
+{
+  "flux": {
+    "onlyBuiltDependencies": ["esbuild", "sharp"]
+  }
+}
+```
+
+Flux names the packages it skipped at the end of an install. Allowed packages
+are copied into the project instead of hardlinked, so their build does not
+change the shared store. Scripts need `node` on `PATH`, and native builds need
+`node-gyp`, also with the standalone binary.
+
+## Peer dependencies
+
+Required peers that nothing in the tree provides are installed automatically.
+Optional peers are only linked when already present. A version that does not
+satisfy a peer range produces a warning.
+
+## Workspaces
+
+```json
+{ "workspaces": ["packages/*"] }
+```
+
+One `flux install`, from the root or any workspace, installs them all with a
+single lockfile. Depend on a sibling with `"workspace:*"` or a matching version
+range. See [docs/workspaces.md](docs/workspaces.md).
+
+## Pruning the store
+
+`flux cache prune` removes packages that no project hardlinks to, their
+tarballs, and expired metadata. Packages that were ever copied (build scripts,
+or a project on another filesystem) are kept, because their use cannot be
+detected. Do not run it while an install is in progress.
 
 ## Configuration
 
@@ -167,15 +231,12 @@ store. Commit it.
 
 Flux is an alpha release, and these gaps are worth knowing before you rely on it:
 
-- Lifecycle scripts (`preinstall`, `install`, `postinstall`) are never run, so
-  packages that compile native code at install time will not work.
-- Peer dependencies are resolved but not auto-installed.
-- Workspaces and monorepos are not supported.
+- A script that edits another package's files in place (as `patch-package`
+  does) changes the shared store, and so every project using that package.
 - The `os` and `cpu` fields are not enforced.
-- The store has no garbage collection; use `flux cache clean` to reclaim space.
-
-Planned work includes registry search, a dependency tree viewer, workspace
-support, and vulnerability scanning.
+- Each package version is linked against one set of peers for the whole project.
+- Workspace globs support `*`, `**` and `!` exclusions, and workspaces cannot be
+  filtered or published.
 
 ## Contributing
 

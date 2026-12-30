@@ -3,6 +3,7 @@ import { spawn } from 'child_process';
 import { readPackageJson } from '../utils/fileSystem.js';
 import { getErrorMessage } from '../utils/errors.js';
 import logger from '../utils/logger.js';
+import { loadProject } from '../project.js';
 
 export const run = async (script: string): Promise<void> => {
     try {
@@ -21,14 +22,17 @@ export const run = async (script: string): Promise<void> => {
             process.exit(1);
         }
 
-        const binDir = path.join(projectDir, 'node_modules', '.bin');
+        const { rootDir } = await loadProject(projectDir);
+        const binDirs = [...new Set([projectDir, rootDir])].map((dir) =>
+            path.join(dir, 'node_modules', '.bin')
+        );
         const child = spawn(command, {
             shell: true,
             stdio: 'inherit',
             cwd: projectDir,
             env: {
                 ...process.env,
-                PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+                PATH: [...binDirs, process.env.PATH ?? ''].join(path.delimiter),
             },
         });
 

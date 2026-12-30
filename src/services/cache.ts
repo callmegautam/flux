@@ -30,7 +30,7 @@ const directorySize = async (target: string): Promise<number> => {
     return total;
 };
 
-const human = (bytes: number): string => {
+export const human = (bytes: number): string => {
     const units = ['B', 'KB', 'MB', 'GB'];
     let value = bytes;
     let unit = 0;
